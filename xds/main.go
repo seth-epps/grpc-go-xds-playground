@@ -71,12 +71,11 @@ func main() {
 	var endpointPort uint32 = 9090
 	xdsAddr := "listener"
 
-
 	edsEndpoint := &endpoint.ClusterLoadAssignment{
 		ClusterName: clusterName,
 		Endpoints: []*endpoint.LocalityLbEndpoints{
 			{
-				Locality: &core.Locality{Zone: "local"},
+				Locality:            &core.Locality{Zone: "local"},
 				LoadBalancingWeight: wrapperspb.UInt32(1),
 				LbEndpoints: []*endpoint.LbEndpoint{
 					{
@@ -86,7 +85,7 @@ func main() {
 									Address: &core.Address_SocketAddress{
 										SocketAddress: &core.SocketAddress{
 											Protocol: core.SocketAddress_TCP,
-											Address: endpointAddr ,
+											Address:  endpointAddr,
 											PortSpecifier: &core.SocketAddress_PortValue{
 												PortValue: endpointPort,
 											},
@@ -201,7 +200,7 @@ func main() {
 		log.Fatalf("failed to create snapshot: %v", err)
 	}
 
-	// This doesn't use the default node id / constant hash so you actually need to specify 
+	// This doesn't use the default node id / constant hash so you actually need to specify
 	// the node in the xds bootstrap
 	if err := configCache.SetSnapshot(context.Background(), nodeID, snapshot); err != nil {
 		log.Fatalf("failed to set snapshot: %v", err)
