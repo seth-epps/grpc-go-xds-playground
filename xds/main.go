@@ -6,9 +6,11 @@ import (
 	"log"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 
 	"github.com/envoyproxy/go-control-plane/pkg/cache/types"
@@ -67,116 +69,133 @@ func main() {
 	configCache := cache.NewSnapshotCache(false, cache.IDHash{}, &loggingAdapter{logger})
 
 	clusterName := "service_cluster"
-	endpointAddr := "0.0.0.0"
-	var endpointPort uint32 = 9090
 	xdsAddr := "listener"
 
+	// endpointState manages the list of active endpoints
+	type endpointInfo struct {
+		IP   string
+		Port uint32
+	}
+	var (
+		activeEndpoints = []endpointInfo{{IP: "0.0.0.0", Port: 9090}}
+		version         = 0
+		mu              sync.Mutex
+	)
 
-	edsEndpoint := &endpoint.ClusterLoadAssignment{
-		ClusterName: clusterName,
-		Endpoints: []*endpoint.LocalityLbEndpoints{
-			{
-				Locality: &core.Locality{Zone: "local"},
-				LoadBalancingWeight: wrapperspb.UInt32(1),
-				LbEndpoints: []*endpoint.LbEndpoint{
-					{
-						HostIdentifier: &endpoint.LbEndpoint_Endpoint{
-							Endpoint: &endpoint.Endpoint{
-								Address: &core.Address{
-									Address: &core.Address_SocketAddress{
-										SocketAddress: &core.SocketAddress{
-											Protocol: core.SocketAddress_TCP,
-											Address: endpointAddr ,
-											PortSpecifier: &core.SocketAddress_PortValue{
-												PortValue: endpointPort,
-											},
-										},
+	// createSnapshot generates a new snapshot based on the current activeEndpoints
+	createSnapshot := func() (cache.ResourceSnapshot, error) {
+		version++
+		versionStr := strconv.Itoa(version)
+
+		var lbEndpoints []*endpoint.LbEndpoint
+		for _, ep := range activeEndpoints {
+			lbEndpoints = append(lbEndpoints, &endpoint.LbEndpoint{
+				HostIdentifier: &endpoint.LbEndpoint_Endpoint{
+					Endpoint: &endpoint.Endpoint{
+						Address: &core.Address{
+							Address: &core.Address_SocketAddress{
+								SocketAddress: &core.SocketAddress{
+									Protocol: core.SocketAddress_TCP,
+									Address:  ep.IP,
+									PortSpecifier: &core.SocketAddress_PortValue{
+										PortValue: ep.Port,
 									},
 								},
 							},
 						},
 					},
 				},
-			},
-		},
-	}
+			})
+		}
 
-	cdsCluster := &cluster.Cluster{
-		Name:                 clusterName,
-		ConnectTimeout:       &durationpb.Duration{Seconds: 5},
-		ClusterDiscoveryType: &cluster.Cluster_Type{Type: cluster.Cluster_EDS},
-		EdsClusterConfig: &cluster.Cluster_EdsClusterConfig{
-			EdsConfig: &core.ConfigSource{
-				ConfigSourceSpecifier: &core.ConfigSource_Ads{
-					Ads: &core.AggregatedConfigSource{},
+		edsEndpoint := &endpoint.ClusterLoadAssignment{
+			ClusterName: clusterName,
+			Endpoints: []*endpoint.LocalityLbEndpoints{
+				{
+					Locality:            &core.Locality{Zone: "local"},
+					LoadBalancingWeight: wrapperspb.UInt32(1),
+					LbEndpoints:         lbEndpoints,
 				},
 			},
-			ServiceName: clusterName,
-		},
-	}
+		}
 
-	routerpb, _ := anypb.New(&routerv3.Router{})
-	httpConnectionManager := &manager.HttpConnectionManager{
-		HttpFilters: []*manager.HttpFilter{
-			{
-				Name: wellknown.Router,
-				ConfigType: &manager.HttpFilter_TypedConfig{
-					TypedConfig: routerpb,
-				},
-			},
-		},
-		RouteSpecifier: &manager.HttpConnectionManager_Rds{
-			Rds: &manager.Rds{
-				ConfigSource: &core.ConfigSource{
+		cdsCluster := &cluster.Cluster{
+			Name:                 clusterName,
+			ConnectTimeout:       &durationpb.Duration{Seconds: 5},
+			ClusterDiscoveryType: &cluster.Cluster_Type{Type: cluster.Cluster_EDS},
+			EdsClusterConfig: &cluster.Cluster_EdsClusterConfig{
+				EdsConfig: &core.ConfigSource{
 					ConfigSourceSpecifier: &core.ConfigSource_Ads{
 						Ads: &core.AggregatedConfigSource{},
 					},
 				},
-				RouteConfigName: "local_route",
+				ServiceName: clusterName,
 			},
-		},
-	}
+		}
 
-	httpConnectionManagerpb, _ := anypb.New(httpConnectionManager)
+		routerpb, _ := anypb.New(&routerv3.Router{})
+		httpConnectionManager := &manager.HttpConnectionManager{
+			HttpFilters: []*manager.HttpFilter{
+				{
+					Name: wellknown.Router,
+					ConfigType: &manager.HttpFilter_TypedConfig{
+						TypedConfig: routerpb,
+					},
+				},
+			},
+			RouteSpecifier: &manager.HttpConnectionManager_Rds{
+				Rds: &manager.Rds{
+					ConfigSource: &core.ConfigSource{
+						ConfigSourceSpecifier: &core.ConfigSource_Ads{
+							Ads: &core.AggregatedConfigSource{},
+						},
+					},
+					RouteConfigName: "local_route",
+				},
+			},
+		}
 
-	ldsListener := &listener.Listener{
-		Name: xdsAddr,
-		FilterChains: []*listener.FilterChain{
-			{
-				Filters: []*listener.Filter{
-					{
-						Name: xdsAddr,
-						ConfigType: &listener.Filter_TypedConfig{
-							TypedConfig: httpConnectionManagerpb,
+		httpConnectionManagerpb, _ := anypb.New(httpConnectionManager)
+
+		ldsListener := &listener.Listener{
+			Name: xdsAddr,
+			FilterChains: []*listener.FilterChain{
+				{
+					Filters: []*listener.Filter{
+						{
+							Name: xdsAddr,
+							ConfigType: &listener.Filter_TypedConfig{
+								TypedConfig: httpConnectionManagerpb,
+							},
 						},
 					},
 				},
 			},
-		},
-		ApiListener: &listener.ApiListener{
-			ApiListener: httpConnectionManagerpb,
-		},
-	}
+			ApiListener: &listener.ApiListener{
+				ApiListener: httpConnectionManagerpb,
+			},
+		}
 
-	rdsRoute := &route.RouteConfiguration{
-		Name: "local_route",
-		VirtualHosts: []*route.VirtualHost{
-			{
-				Name:    "local",
-				Domains: []string{"*"},
-				Routes: []*route.Route{
-					{
-						Match: &route.RouteMatch{
-							PathSpecifier: &route.RouteMatch_Prefix{Prefix: "/"},
-						},
-						Action: &route.Route_Route{
-							Route: &route.RouteAction{
-								ClusterSpecifier: &route.RouteAction_WeightedClusters{
-									WeightedClusters: &route.WeightedCluster{
-										Clusters: []*route.WeightedCluster_ClusterWeight{
-											{
-												Name:   clusterName,
-												Weight: wrapperspb.UInt32(100),
+		rdsRoute := &route.RouteConfiguration{
+			Name: "local_route",
+			VirtualHosts: []*route.VirtualHost{
+				{
+					Name:    "local",
+					Domains: []string{"*"},
+					Routes: []*route.Route{
+						{
+							Match: &route.RouteMatch{
+								PathSpecifier: &route.RouteMatch_Prefix{Prefix: "/"},
+							},
+							Action: &route.Route_Route{
+								Route: &route.RouteAction{
+									ClusterSpecifier: &route.RouteAction_WeightedClusters{
+										WeightedClusters: &route.WeightedCluster{
+											Clusters: []*route.WeightedCluster_ClusterWeight{
+												{
+													Name:   clusterName,
+													Weight: wrapperspb.UInt32(100),
+												},
 											},
 										},
 									},
@@ -186,17 +205,19 @@ func main() {
 					},
 				},
 			},
-		},
+		}
+
+		return cache.NewSnapshot(versionStr,
+			map[resource.Type][]types.Resource{
+				resource.ClusterType:  {cdsCluster},
+				resource.ListenerType: {ldsListener},
+				resource.RouteType:    {rdsRoute},
+				resource.EndpointType: {edsEndpoint},
+			},
+		)
 	}
 
-	snapshot, err := cache.NewSnapshot("1",
-		map[resource.Type][]types.Resource{
-			resource.ClusterType:  {cdsCluster},
-			resource.ListenerType: {ldsListener},
-			resource.RouteType:    {rdsRoute},
-			resource.EndpointType: {edsEndpoint},
-		},
-	)
+	snapshot, err := createSnapshot()
 	if err != nil {
 		log.Fatalf("failed to create snapshot: %v", err)
 	}
@@ -206,6 +227,63 @@ func main() {
 	if err := configCache.SetSnapshot(context.Background(), nodeID, snapshot); err != nil {
 		log.Fatalf("failed to set snapshot: %v", err)
 	}
+
+	// Start HTTP server for commands
+	go func() {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/add", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			ip := r.URL.Query().Get("ip")
+			if ip == "" {
+				ip = "0.0.0.0"
+			}
+			portStr := r.URL.Query().Get("port")
+			port, _ := strconv.ParseUint(portStr, 10, 32)
+			if port == 0 {
+				http.Error(w, "invalid port", http.StatusBadRequest)
+				return
+			}
+			activeEndpoints = append(activeEndpoints, endpointInfo{IP: ip, Port: uint32(port)})
+			newSnapshot, _ := createSnapshot()
+			configCache.SetSnapshot(context.Background(), nodeID, newSnapshot)
+			fmt.Fprintf(w, "Added endpoint %s:%d\n", ip, port)
+			log.Printf("Added endpoint %s:%d, new version %d", ip, port, version)
+		})
+		mux.HandleFunc("/remove", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			portStr := r.URL.Query().Get("port")
+			port, _ := strconv.ParseUint(portStr, 10, 32)
+			var newEndpoints []endpointInfo
+			for _, ep := range activeEndpoints {
+				if ep.Port != uint32(port) {
+					newEndpoints = append(newEndpoints, ep)
+				}
+			}
+			if len(newEndpoints) == len(activeEndpoints) {
+				fmt.Fprintf(w, "Endpoint with port %d not found\n", port)
+				return
+			}
+			activeEndpoints = newEndpoints
+			newSnapshot, _ := createSnapshot()
+			configCache.SetSnapshot(context.Background(), nodeID, newSnapshot)
+			fmt.Fprintf(w, "Removed endpoint with port %d\n", port)
+			log.Printf("Removed endpoint with port %d, new version %d", port, version)
+		})
+		mux.HandleFunc("/list", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, ep := range activeEndpoints {
+				fmt.Fprintf(w, "%s:%d\n", ep.IP, ep.Port)
+			}
+		})
+
+		log.Printf("Command server listening on :18001")
+		if err := http.ListenAndServe(":18001", mux); err != nil {
+			log.Fatalf("command server failed: %v", err)
+		}
+	}()
 
 	xdsServer := server.NewServer(context.Background(), configCache, &callbacks{})
 	grpcServer := grpc.NewServer()
